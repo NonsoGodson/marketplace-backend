@@ -1,0 +1,769 @@
+// Prisma schema — MVP Step 1: Auth + Users
+// Additional models (Seller, Store, Product, Service, Order, Booking, etc.)
+// will be added in later steps per the approved build sequence.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// A flexible, self-referencing category tree so admins can add/reorder/
+// nest categories without any schema change. depth is denormalized
+// (0 = top-level, 1 = subcategory, ...) purely to make "top-level only"
+// and breadth queries cheap without a recursive CTE on every listing page.
+// Distinguishes the two marketplace branches. A category's type is always the
+// same as its parent's; the category service enforces that.
+enum CategoryType {
+  PRODUCT
+  SERVICE
+}
+
+model Category {
+  id       String  @id @default(uuid())
+  name     String
+  slug     String  @unique
+  parentId String?
+  parent   Category? @relation("CategoryToSubcategory", fields: [parentId], references: [id], onDelete: Restrict)
+  children Category[] @relation("CategoryToSubcategory")
+
+  // Existing rows default to PRODUCT when the column is added.
+  type       CategoryType @default(PRODUCT)
+  depth      Int     @default(0)
+  sortOrder  Int     @default(0)
+  isActive   Boolean @default(true)
+  iconUrl    String?
+  description String?
+  products   Product[]
+  services   Service[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([parentId])
+  @@index([isActive])
+  @@index([sortOrder])
+  @@index([type])
+}
+
+// --- Products & Search (Step 3) ---
+// Store is a deliberately minimal stub for now — just enough for a Product
+// to have an owner. Seller Onboarding (next step) fleshes this out with
+// business info, verification, payout details, etc. without touching Product.
+// --- Seller Onboarding (Step 4) ---
+// --- Cart & Checkout (Step 5) ---
+// --- Services & Bookings (Step 6) ---
+enum ServicePricingModel {
+  FIXED
+  HOURLY
+  PER_SESSION
+}
+
+enum ServiceLocationType {
+  ONLINE
+  IN_PERSON
+  BOTH
+}
+
+enum ServiceStatus {
+  DRAFT
+  PUBLISHED
+  ARCHIVED
+  SUSPENDED
+}
+
+// --- Reviews & Messaging (Step 8) ---
+enum ReviewTargetType {
+  PRODUCT
+  SERVICE
+  SELLER
+}
+
+enum ReviewStatus {
+  PUBLISHED
+  REMOVED // moderated off — kept in the table (not hard-deleted) for audit/dispute history
+}
+
+model Review {
+  id         String           @id @default(uuid())
+  authorId   String
+  author     User             @relation(fields: [authorId], references: [id], onDelete: Cascade)
+  targetType ReviewTargetType
+
+  // Exactly one of these three is set, matching targetType — enforced in
+  // application code, not by the DB (Prisma/Postgres can't express an
+  // exclusive-OR constraint declaratively here).
+  productId String?
+  product   Product? @relation(fields: [productId], references: [id], onDelete: Cascade)
+  serviceId String?
+  service   Service? @relation(fields: [serviceId], references: [id], onDelete: Cascade)
+  storeId   String?
+  store     Store?   @relation(fields: [storeId], references: [id], onDelete: Cascade)
+
+  rating             Int // 1-5, validated in the DTO
+  body               String?
+  isVerifiedPurchase Boolean      @default(false)
+  status             ReviewStatus @default(PUBLISHED)
+  moderationReason   String? // set by admin on removal; not shown to the review's author as a public label
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  reports   Report[]
+
+  // One review per author per target. NULL fields don't collide with each
+  // other in Postgres, so e.g. a SERVICE review (productId always null)
+  // never falsely conflicts with a PRODUCT review's unique constraint.
+  @@unique([authorId, productId])
+  @@unique([authorId, serviceId])
+  @@unique([authorId, storeId])
+  @@index([productId])
+  @@index([serviceId])
+  @@index([storeId])
+  @@index([status])
+}
+
+// A buyer-seller thread, optionally anchored to the order/booking it's about
+// (so support/disputes can pull the right context) — both nullable for a
+// general pre-purchase inquiry thread.
+model Conversation {
+  id        String   @id @default(uuid())
+  buyerId   String
+  buyer     User     @relation(fields: [buyerId], references: [id], onDelete: Cascade)
+  storeId   String
+  store     Store    @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  orderId   String?
+  bookingId String?
+
+  blockedByBuyer  Boolean @default(false)
+  blockedBySeller Boolean @default(false)
+
+  messages Message[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([buyerId])
+  @@index([storeId])
+}
+
+model Message {
+  id             String       @id @default(uuid())
+  conversationId String
+  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  senderId       String
+  sender         User         @relation(fields: [senderId], references: [id], onDelete: Cascade)
+  body           String
+  attachmentUrl  String?
+  readAt         DateTime?
+
+  createdAt DateTime @default(now())
+
+  @@index([conversationId])
+}
+
+model Service {
+  id         String   @id @default(uuid())
+  storeId    String
+  store      Store    @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  categoryId String
+  category   Category @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+
+  title       String
+  slug        String   @unique
+  description String
+  status      ServiceStatus @default(DRAFT)
+
+  pricingModel ServicePricingModel @default(FIXED)
+  price        Decimal             @db.Decimal(12, 2) // flat fee, or rate/hour, or rate/session depending on pricingModel
+  currency     String              @default("NGN")
+
+  locationType    ServiceLocationType @default(IN_PERSON)
+  location        String? // required in practice when locationType != ONLINE; not DB-enforced
+  durationMinutes Int // used to compute scheduledEnd and, for HOURLY, the price
+
+  requirements      String? // what the customer needs to provide/prepare
+  cancellationPolicy String?
+
+  images       ServiceImage[]
+  availability ServiceAvailability[]
+  bookings     Booking[]
+  reviews      Review[]
+  reports      Report[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([storeId])
+  @@index([categoryId])
+  @@index([status])
+}
+
+model ServiceImage {
+  id        String  @id @default(uuid())
+  serviceId String
+  service   Service @relation(fields: [serviceId], references: [id], onDelete: Cascade)
+  url       String
+  sortOrder Int     @default(0)
+
+  @@index([serviceId])
+}
+
+// Simple recurring weekly availability window, e.g. Mon 09:00-17:00.
+// Specific-date blackouts (holidays, one-off unavailability) are a natural
+// follow-up but not required for the MVP booking flow.
+model ServiceAvailability {
+  id        String  @id @default(uuid())
+  serviceId String
+  service   Service @relation(fields: [serviceId], references: [id], onDelete: Cascade)
+  dayOfWeek Int // 0 = Sunday ... 6 = Saturday
+  startTime String // "09:00", 24h, in the seller's local time
+  endTime   String // "17:00"
+
+  @@index([serviceId])
+}
+
+enum BookingStatus {
+  PENDING // awaiting seller confirmation
+  CONFIRMED
+  COMPLETED
+  CANCELLED
+}
+
+model Booking {
+  id        String   @id @default(uuid())
+  serviceId String
+  service   Service  @relation(fields: [serviceId], references: [id], onDelete: Restrict)
+  buyerId   String
+  buyer     User     @relation(fields: [buyerId], references: [id], onDelete: Restrict)
+  storeId   String   // denormalized from service.storeId so seller queries don't need a join
+
+  scheduledStart DateTime
+  scheduledEnd   DateTime
+  status         BookingStatus @default(PENDING)
+
+  priceSnapshot    Decimal @db.Decimal(12, 2) // what was actually charged, independent of later price edits
+  commissionAmount Decimal @db.Decimal(12, 2)
+  payoutAmount     Decimal @db.Decimal(12, 2)
+
+  customerNotes String? // what the customer told the seller they need (from Service.requirements)
+  payment       BookingPayment?
+  disputes      Dispute[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([serviceId])
+  @@index([storeId])
+  @@index([buyerId])
+  @@index([status])
+  // Prevents two CONFIRMED/PENDING bookings for the exact same service+start
+  // slot; broader overlap (different start times that still overlap in
+  // duration) is checked in application code, not by the DB.
+  @@unique([serviceId, scheduledStart])
+}
+
+// Kept as its own table rather than reusing Payment/Order — a booking is
+// always a single-seller transaction, so it doesn't need Order's multi-seller
+// split machinery, just the same provider abstraction.
+model BookingPayment {
+  id                String        @id @default(uuid())
+  bookingId         String        @unique
+  booking           Booking       @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  provider          PayoutProvider
+  externalPaymentId String
+  amount            Decimal       @db.Decimal(12, 2)
+  currency          String        @default("NGN")
+  status            PaymentStatus @default(PENDING)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model Cart {
+  id     String     @id @default(uuid())
+  userId String     @unique // one active cart per user
+  user   User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  items  CartItem[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model CartItem {
+  id        String          @id @default(uuid())
+  cartId    String
+  cart      Cart            @relation(fields: [cartId], references: [id], onDelete: Cascade)
+  productId String
+  product   Product         @relation(fields: [productId], references: [id], onDelete: Cascade)
+  variantId String?
+  variant   ProductVariant? @relation(fields: [variantId], references: [id], onDelete: Cascade)
+  quantity  Int
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // A product can appear once per cart per chosen variant (re-adding bumps quantity instead).
+  @@unique([cartId, productId, variantId])
+}
+
+enum OrderStatus {
+  PENDING_PAYMENT
+  PAID // payment captured; fulfilment in progress across one or more sellers
+  PARTIALLY_FULFILLED
+  COMPLETED
+  CANCELLED
+}
+
+enum SellerOrderStatus {
+  PENDING // awaiting seller confirmation
+  CONFIRMED
+  SHIPPED
+  DELIVERED
+  CANCELLED
+  REFUNDED
+}
+
+enum PaymentStatus {
+  PENDING
+  SUCCEEDED
+  FAILED
+  REFUNDED
+  PARTIALLY_REFUNDED
+}
+
+// The single customer-facing checkout. One payment is taken against this,
+// then fanned out into per-seller SellerOrders below — this is the "one
+// checkout, N fulfilments" split the architecture calls for.
+model Order {
+  id            String      @id @default(uuid())
+  buyerId       String
+  buyer         User        @relation(fields: [buyerId], references: [id], onDelete: Restrict)
+  status        OrderStatus @default(PENDING_PAYMENT)
+  totalAmount   Decimal     @db.Decimal(12, 2)
+  currency      String      @default("NGN")
+
+  sellerOrders SellerOrder[]
+  payment      Payment?
+  disputes     Dispute[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([buyerId])
+  @@index([status])
+}
+
+// One per seller represented in the cart at checkout time — this is the unit
+// a seller actually manages (confirm/ship/cancel) and the unit commission is
+// computed against, independent of how many other sellers were in the cart.
+model SellerOrder {
+  id                String            @id @default(uuid())
+  orderId           String
+  order             Order             @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  storeId           String
+  store             Store             @relation(fields: [storeId], references: [id], onDelete: Restrict)
+  status            SellerOrderStatus @default(PENDING)
+  subtotal          Decimal           @db.Decimal(12, 2)
+  commissionAmount  Decimal           @db.Decimal(12, 2) // platform's cut
+  payoutAmount      Decimal           @db.Decimal(12, 2) // subtotal - commission, what the seller nets
+
+  items OrderItem[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([storeId])
+  @@index([status])
+}
+
+// Line items snapshot price/title at purchase time so later edits to the
+// Product don't rewrite history on a completed order.
+model OrderItem {
+  id            String      @id @default(uuid())
+  sellerOrderId String
+  sellerOrder   SellerOrder @relation(fields: [sellerOrderId], references: [id], onDelete: Cascade)
+  productId     String
+  product       Product     @relation(fields: [productId], references: [id], onDelete: Restrict)
+  variantId     String?
+  titleSnapshot String
+  priceSnapshot Decimal     @db.Decimal(12, 2)
+  quantity      Int
+  lineTotal     Decimal     @db.Decimal(12, 2)
+
+  @@index([sellerOrderId])
+  @@index([productId])
+}
+
+// One payment per Order (the customer pays once for the whole cart).
+// Provider-abstracted per the architecture brief — this table doesn't care
+// whether PaymentProvider is backed by Stripe Connect or something else later.
+model Payment {
+  id                String        @id @default(uuid())
+  orderId           String        @unique
+  order             Order         @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  provider          PayoutProvider
+  externalPaymentId String // provider's payment/intent id — opaque reference, no card data ever stored here
+  amount            Decimal       @db.Decimal(12, 2)
+  currency          String        @default("NGN")
+  status            PaymentStatus @default(PENDING)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+enum StoreStatus {
+  PENDING
+  ACTIVE
+  SUSPENDED
+}
+
+enum StoreVerificationStatus {
+  NOT_SUBMITTED
+  PENDING_REVIEW
+  APPROVED
+  REJECTED
+}
+
+enum PayoutProvider {
+  STRIPE_CONNECT
+  PAYSTACK
+  MANUAL // admin-mediated payout, for markets/providers not yet integrated
+}
+
+enum PayoutAccountStatus {
+  PENDING
+  VERIFIED
+  DISABLED
+}
+
+model Store {
+  id          String     @id @default(uuid())
+  ownerId     String     @unique // one store per user for MVP; relax to 1:many later if needed
+  owner       User       @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  businessName String
+  slug        String     @unique
+  status      StoreStatus @default(PENDING)
+  products    Product[]
+
+  // Onboarding profile
+  description      String?
+  contactEmail     String?
+  contactPhone     String?
+  country          String?
+  logoUrl          String?
+  offersServices   Boolean @default(false)
+
+  // Verification workflow
+  verificationStatus StoreVerificationStatus @default(NOT_SUBMITTED)
+  verificationNotes  String? // reviewer's reason on rejection; not shown to other sellers
+  submittedAt        DateTime?
+  reviewedAt          DateTime?
+  reviewedById        String?
+
+  payoutAccount PayoutAccount?
+  sellerOrders  SellerOrder[]
+  services      Service[]
+  reviews       Review[]
+  conversations Conversation[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([verificationStatus])
+  @@index([status])
+}
+
+// Deliberately provider-agnostic and holds no raw bank/card details — only a
+// reference token issued by the payment provider's own onboarding (e.g. a
+// Stripe Connect account id). Matches the PaymentProvider abstraction the
+// architecture calls for, and keeps actual financial data out of our DB.
+model PayoutAccount {
+  id                 String               @id @default(uuid())
+  storeId            String               @unique
+  store              Store                @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  provider           PayoutProvider
+  externalAccountId  String // opaque id/token from the provider, never a raw account number
+  status             PayoutAccountStatus  @default(PENDING)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+enum ProductType {
+  PHYSICAL
+  DIGITAL
+}
+
+enum ProductStatus {
+  DRAFT
+  PUBLISHED
+  ARCHIVED
+  SUSPENDED // set by admin/trust & safety, not the seller
+}
+
+enum ProductCondition {
+  NEW
+  USED
+  REFURBISHED
+}
+
+model Product {
+  id          String   @id @default(uuid())
+  storeId     String
+  store       Store    @relation(fields: [storeId], references: [id], onDelete: Cascade)
+  categoryId  String
+  category    Category @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+
+  title       String
+  slug        String   @unique
+  description String
+  type        ProductType
+  status      ProductStatus @default(DRAFT)
+
+  price         Decimal @db.Decimal(12, 2)
+  discountPrice Decimal? @db.Decimal(12, 2)
+  currency      String   @default("NGN")
+
+  sku       String? @unique
+  brand     String?
+  condition ProductCondition?
+  location  String?
+
+  // Only meaningful for products with no variants; a variant's own
+  // stockQuantity is authoritative once variants exist.
+  stockQuantity Int @default(0)
+
+  // Free-form for now (e.g. { methods: ["pickup","courier"], regions: [...] }) —
+  // kept as JSON rather than a rigid schema since delivery/logistics providers
+  // are meant to be pluggable per the architecture brief.
+  deliveryOptions Json?
+
+  viewCount Int @default(0)
+
+  images   ProductImage[]
+  variants ProductVariant[]
+  cartItems  CartItem[]
+  orderItems OrderItem[]
+  reviews    Review[]
+  reports    Report[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([storeId])
+  @@index([categoryId])
+  @@index([status])
+  @@index([type])
+}
+
+model ProductImage {
+  id        String  @id @default(uuid())
+  productId String
+  product   Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+  url       String
+  altText   String?
+  sortOrder Int     @default(0)
+
+  @@index([productId])
+}
+
+model ProductVariant {
+  id            String  @id @default(uuid())
+  productId     String
+  product       Product @relation(fields: [productId], references: [id], onDelete: Cascade)
+  name          String  // e.g. "Color", "Size"
+  value         String  // e.g. "Red", "XL"
+  sku           String? @unique
+  priceOverride Decimal? @db.Decimal(12, 2)
+  stockQuantity Int      @default(0)
+  cartItems     CartItem[]
+
+  @@index([productId])
+}
+
+enum UserRole {
+  BUYER
+  SELLER
+  BUYER_SELLER
+  ADMIN
+  SUPPORT_ADMIN
+}
+
+enum UserStatus {
+  ACTIVE
+  SUSPENDED
+  PENDING_VERIFICATION
+  DEACTIVATED
+}
+
+// --- Trust & Safety (Step 10) ---
+enum ReportTargetType {
+  PRODUCT
+  SERVICE
+  USER
+  REVIEW
+}
+
+enum ReportReason {
+  SPAM
+  FRAUD
+  PROHIBITED_ITEM
+  HARASSMENT
+  INTELLECTUAL_PROPERTY
+  INAPPROPRIATE_CONTENT
+  OTHER
+}
+
+enum ReportStatus {
+  OPEN
+  UNDER_REVIEW
+  RESOLVED
+  DISMISSED
+}
+
+model Report {
+  id         String           @id @default(uuid())
+  reporterId String
+  reporter   User             @relation("ReportsFiled", fields: [reporterId], references: [id], onDelete: Cascade)
+  targetType ReportTargetType
+
+  // Exactly one of these four is set, matching targetType — validated in
+  // application code (same pattern as Review's target fields).
+  productId    String?
+  product      Product? @relation(fields: [productId], references: [id], onDelete: Cascade)
+  serviceId    String?
+  service      Service? @relation(fields: [serviceId], references: [id], onDelete: Cascade)
+  reviewId     String?
+  review       Review?  @relation(fields: [reviewId], references: [id], onDelete: Cascade)
+  targetUserId String?
+  targetUser   User?    @relation("ReportsReceived", fields: [targetUserId], references: [id], onDelete: Cascade)
+
+  reason ReportReason
+  details String?
+
+  status          ReportStatus @default(OPEN)
+  resolutionNotes String?
+  resolvedById    String?
+  resolvedBy      User?        @relation("ReportsResolved", fields: [resolvedById], references: [id], onDelete: SetNull)
+  resolvedAt      DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([status])
+  @@index([productId])
+  @@index([serviceId])
+  @@index([targetUserId])
+}
+
+enum DisputeReason {
+  ITEM_NOT_RECEIVED
+  ITEM_NOT_AS_DESCRIBED
+  SERVICE_NOT_RENDERED
+  UNAUTHORIZED_CHARGE
+  OTHER
+}
+
+enum DisputeStatus {
+  OPEN
+  UNDER_REVIEW
+  RESOLVED_BUYER   // buyer wins — full/partial refund issued
+  RESOLVED_SELLER  // seller wins — no refund
+  CLOSED           // withdrawn or otherwise closed without a ruling
+}
+
+// Tied to exactly one of Order/Booking — the thing actually in dispute.
+// Deliberately separate from Report: a Report can be filed by anyone about
+// anything (spam, harassment); a Dispute is specifically a buyer/seller
+// disagreement over a completed-or-in-progress transaction, and carries a
+// refund amount a Report never would.
+model Dispute {
+  id          String        @id @default(uuid())
+  raisedById  String
+  raisedBy    User          @relation("DisputesRaised", fields: [raisedById], references: [id], onDelete: Cascade)
+  orderId     String?
+  order       Order?        @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  bookingId   String?
+  booking     Booking?      @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+
+  reason      DisputeReason
+  description String
+  status      DisputeStatus @default(OPEN)
+
+  resolutionNotes String?
+  refundAmount    Decimal?  @db.Decimal(12, 2)
+  resolvedById    String?
+  resolvedBy      User?     @relation("DisputesResolved", fields: [resolvedById], references: [id], onDelete: SetNull)
+  resolvedAt      DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([status])
+  @@index([orderId])
+  @@index([bookingId])
+}
+
+model User {
+  id            String     @id @default(uuid())
+  email         String     @unique
+  phone         String?    @unique
+  passwordHash  String
+  firstName     String
+  lastName      String
+  role          UserRole   @default(BUYER)
+  status        UserStatus @default(PENDING_VERIFICATION)
+  emailVerified Boolean    @default(false)
+  avatarUrl     String?
+
+  refreshTokens RefreshToken[]
+  auditLogs     AuditLog[]
+  store         Store?
+  cart          Cart?
+  orders        Order[]
+  bookings      Booking[]
+  reviews       Review[]
+  conversations Conversation[]
+  messages      Message[]
+  reportsFiled     Report[]   @relation("ReportsFiled")
+  reportsReceived  Report[]   @relation("ReportsReceived")
+  reportsResolved  Report[]   @relation("ReportsResolved")
+  disputesRaised   Dispute[]  @relation("DisputesRaised")
+  disputesResolved Dispute[]  @relation("DisputesResolved")
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([role])
+  @@index([status])
+}
+
+// Supports refresh-token rotation and multi-device sessions.
+model RefreshToken {
+  id        String   @id @default(uuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash String
+  revoked   Boolean  @default(false)
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+
+  @@index([userId])
+}
+
+// Minimal audit trail from day one — required for trust & safety / disputes later.
+model AuditLog {
+  id        String   @id @default(uuid())
+  userId    String?
+  user      User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+  action    String
+  metadata  Json?
+  ipAddress String?
+  createdAt DateTime @default(now())
+
+  @@index([userId])
+  @@index([action])
+}
