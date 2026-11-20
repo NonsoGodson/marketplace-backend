@@ -50,21 +50,28 @@ export class CartService {
 
     const cart = await this.getOrCreateCart(userId);
 
-    return this.prisma.cartItem.upsert({
+    const existing = await this.prisma.cartItem.findFirst({
       where: {
-        cartId_productId_variantId: {
-          cartId: cart.id,
-          productId: dto.productId,
-          variantId: dto.variantId ?? null,
-        },
-      },
-      create: {
         cartId: cart.id,
         productId: dto.productId,
-        variantId: dto.variantId,
+        variantId: dto.variantId ?? null,
+      },
+    });
+
+    if (existing) {
+      return this.prisma.cartItem.update({
+        where: { id: existing.id },
+        data: { quantity: { increment: dto.quantity } },
+      });
+    }
+
+    return this.prisma.cartItem.create({
+      data: {
+        cartId: cart.id,
+        productId: dto.productId,
+        variantId: dto.variantId ?? null,
         quantity: dto.quantity,
       },
-      update: { quantity: { increment: dto.quantity } },
     });
   }
 
